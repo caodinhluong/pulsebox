@@ -1,0 +1,92 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: pulsebox-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pulsebox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulsebox_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-pulsebox}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pulsebox_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pulsebox} -d ${POSTGRES_DB:-pulsebox}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: pulsebox-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    volumes:
+      - pulsebox_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: pulsebox-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsebox}:${POSTGRES_PASSWORD:-pulsebox_dev}@postgres:5432/${POSTGRES_DB:-pulsebox}
+      REDIS_URL: redis://redis:6379
+      API_PORT: 4000
+      JWT_SECRET: ${JWT_SECRET:-pulsebox-local-dev-secret}
+      AI_PROVIDER: ${AI_PROVIDER:-auto}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AUTO_SEED: "true"
+    ports:
+      - "${API_PORT:-4000}:4000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    container_name: pulsebox-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsebox}:${POSTGRES_PASSWORD:-pulsebox_dev}@postgres:5432/${POSTGRES_DB:-pulsebox}
+      REDIS_URL: redis://redis:6379
+      AI_PROVIDER: ${AI_PROVIDER:-auto}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      CLUSTER_SIMILARITY_THRESHOLD: ${CLUSTER_SIMILARITY_THRESHOLD:-0.58}
+      SPIKE_WINDOW_MINUTES: ${SPIKE_WINDOW_MINUTES:-60}
+      SPIKE_MIN_EVENTS: ${SPIKE_MIN_EVENTS:-3}
+      SPIKE_Z_THRESHOLD: ${SPIKE_Z_THRESHOLD:-2.0}
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+      args:
+        VITE_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
+    container_name: pulsebox-web
+    depends_on:
+      - api
+    ports:
+      - "${WEB_PORT:-5173}:80"
+
+volumes:
+  pulsebox_pgdata:
+  pulsebox_redisdata:

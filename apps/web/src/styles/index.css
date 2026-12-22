@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background-color: #090d16;
+    color: #e2e8f0;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+}
+
+/* Hostile CSS inside playground sandbox to demonstrate Shadow DOM immunity */
+.hostile-sandbox-zone * {
+  letter-spacing: 0.04em;
+}
+.hostile-sandbox-zone .hostile-button {
+  background: linear-gradient(90deg, #ec4899, #f59e0b);
+  color: #111827;
+  font-weight: 800;
+  border-radius: 0;
+  text-transform: uppercase;
+}

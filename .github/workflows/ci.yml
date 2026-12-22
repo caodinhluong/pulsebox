@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: pulsebox
+          POSTGRES_PASSWORD: pulsebox_dev
+          POSTGRES_DB: pulsebox
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Build all workspaces (including <10KB widget budget check)
+        run: npm run build
+
+      - name: Run unit + pgvector/Redis integration tests
+        env:
+          RUN_INTEGRATION: "true"
+          DATABASE_URL: postgresql://pulsebox:pulsebox_dev@localhost:5433/pulsebox
+          REDIS_URL: redis://localhost:6380
+        run: npm test

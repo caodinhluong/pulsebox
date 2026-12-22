@@ -1,0 +1,15 @@
+{
+  "name": "@pulsebox/widget",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/pulsebox.iife.js",
+  "module": "./dist/pulsebox.es.js",
+  "scripts": {
+    "build": "vite build && node scripts/check-size.mjs",
+    "dev": "vite build --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "vite": "^6.0.7"
+  }
+}
