@@ -1,4 +1,4 @@
-import type { UrgencyLevel } from './constants.js';
+import { RRF_K, type UrgencyLevel } from './constants.js';
 
 export function l2Normalize(vec: number[]): number[] {
   let normSq = 0;
@@ -58,44 +58,72 @@ export function updateRunningCentroid(
   return l2Normalize(next);
 }
 
+/**
+ * Reciprocal Rank Fusion combining PostgreSQL Full-Text Search rank and pgvector HNSW rank.
+ */
+export function computeRrfScore(
+  ftsRank: number | null | undefined,
+  vectorRank: number | null | undefined,
+  k = RRF_K,
+): number {
+  const fPart = typeof ftsRank === 'number' && ftsRank >= 1 ? 1 / (k + ftsRank) : 0;
+  const vPart = typeof vectorRank === 'number' && vectorRank >= 1 ? 1 / (k + vectorRank) : 0;
+  return Number((fPart + vPart).toFixed(6));
+}
+
 export interface ImpactScoreParams {
   count: number;
   avgSentiment: number; // -1 to 1
   urgencyCounts: Partial<Record<UrgencyLevel, number>>;
   recent24hCount: number;
   withConsoleErrorsCount: number;
+  /** Optional v2 signals: distinct affected users & B2B customer plan mix */
+  uniqueUsersCount?: number;
+  enterpriseCount?: number;
+  proCount?: number;
 }
 
 /**
- * Deterministic 0..100 Impact Score combining:
- * - Volume (log-scaled, max 30 pts)
- * - Negativity (max 25 pts)
- * - Urgency severity ratio (max 25 pts)
+ * Deterministic 0..100 Impact Score v2 combining:
+ * - Effective Volume (weighted toward unique users to prevent single-user spam, max 26 pts)
+ * - Negativity (max 22 pts)
+ * - Urgency severity ratio (max 22 pts)
  * - Recency / velocity in last 24h (max 12 pts)
  * - Runtime crash evidence attached (max 8 pts)
+ * - B2B Customer Plan Impact (Enterprise 2.5x / Pro 1.5x boost, max 10 pts)
  */
 export function computeImpactScore(params: ImpactScoreParams): number {
   const count = Math.max(1, params.count);
-  const volumePts = Math.min(30, Math.log2(count + 1) * 7.5);
+  const effectiveUsers =
+    params.uniqueUsersCount !== undefined && params.uniqueUsersCount > 0
+      ? Math.min(count, params.uniqueUsersCount)
+      : count;
+  // Blend raw count (40%) + unique users (60%) so duplicate spam from 1 account cannot hijack triage
+  const blendedVolume = 0.4 * count + 0.6 * effectiveUsers;
+  const volumePts = Math.min(26, Math.log2(blendedVolume + 1) * 7.2);
 
-  // avgSentiment -1 => 25 pts, 0 => 10 pts, +1 => 0 pts
+  // avgSentiment -1 => 22 pts, 0 => 9 pts, +1 => 0 pts
   const clampedSentiment = Math.max(-1, Math.min(1, params.avgSentiment));
   const negativityPts =
     clampedSentiment < 0
-      ? 10 + Math.abs(clampedSentiment) * 15
-      : Math.max(0, 10 - clampedSentiment * 10);
+      ? 9 + Math.abs(clampedSentiment) * 13
+      : Math.max(0, 9 - clampedSentiment * 9);
 
   const critical = params.urgencyCounts.critical ?? 0;
   const high = params.urgencyCounts.high ?? 0;
   const medium = params.urgencyCounts.medium ?? 0;
   const weightedUrgency = (critical * 1.0 + high * 0.7 + medium * 0.35) / count;
-  const urgencyPts = Math.min(25, weightedUrgency * 25);
+  const urgencyPts = Math.min(22, weightedUrgency * 22);
 
   const velocityPts = Math.min(12, Math.log2(Math.max(0, params.recent24hCount) + 1) * 4.5);
   const crashRatio = Math.min(1, Math.max(0, params.withConsoleErrorsCount) / count);
   const crashPts = crashRatio * 8;
 
-  const total = volumePts + negativityPts + urgencyPts + velocityPts + crashPts;
+  const ent = Math.max(0, params.enterpriseCount ?? 0);
+  const pro = Math.max(0, params.proCount ?? 0);
+  const planScore = Math.min(10, ent * 3.5 + pro * 1.5);
+
+  const total = volumePts + negativityPts + urgencyPts + velocityPts + crashPts + planScore;
   return Math.round(Math.max(0, Math.min(100, total)) * 10) / 10;
 }
 

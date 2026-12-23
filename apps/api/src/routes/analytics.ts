@@ -1,20 +1,32 @@
 import { Hono } from 'hono';
 import type pg from 'pg';
+import type { ApiConfig } from '../config.js';
+import {
+  assertProjectRole,
+  requireAuth,
+  writeAuditLog,
+  type AuthEnv,
+} from '../lib/auth.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function createAnalyticsRouter(pool: pg.Pool) {
-  const app = new Hono();
+export function createAnalyticsRouter(pool: pg.Pool, config: ApiConfig) {
+  const app = new Hono<AuthEnv>();
+  app.use('*', requireAuth(config.jwtSecret));
 
   app.get('/projects/:id/analytics', async (c) => {
     const projectId = c.req.param('id');
     if (!UUID_RE.test(projectId)) return c.json({ error: 'Invalid project id' }, 400);
+    const guard = await assertProjectRole(pool, c, projectId, 'viewer');
+    if (!guard.ok) return guard.response;
 
     const [kpiRes, timelineRes, catRes, alertsRes, releasesRes] = await Promise.all([
       pool.query(
         `SELECT
            (SELECT COUNT(*)::int FROM feedbacks WHERE project_id = $1) AS "totalFeedbacks",
            (SELECT COUNT(*)::int FROM feedbacks WHERE project_id = $1 AND status = 'pending') AS "pendingCount",
+           (SELECT COUNT(*)::int FROM feedbacks WHERE project_id = $1 AND status = 'failed') AS "failedCount",
+           (SELECT COUNT(*)::int FROM feedbacks WHERE project_id = $1 AND pii_redacted = TRUE) AS "piiRedactedCount",
            (SELECT COUNT(*)::int FROM feedbacks WHERE project_id = $1 AND created_at >= NOW() - INTERVAL '24 hours') AS "last24hCount",
            (SELECT COUNT(*)::int FROM feedback_clusters WHERE project_id = $1 AND status IN ('open', 'investigating')) AS "openClusters",
            (SELECT COALESCE(ROUND(AVG(sentiment_score)::numeric, 2), 0)::real FROM feedbacks WHERE project_id = $1 AND sentiment_score IS NOT NULL) AS "avgSentiment",
@@ -57,6 +69,7 @@ export function createAnalyticsRouter(pool: pg.Pool) {
                 r.version AS "releaseVersion", sa.title, sa.category,
                 sa.baseline_mean AS "baselineMean", sa.current_count AS "currentCount",
                 sa.z_score AS "zScore", sa.ratio, sa.acknowledged,
+                sa.webhook_delivered AS "webhookDelivered",
                 sa.triggered_at AS "triggeredAt"
          FROM spike_alerts sa
          LEFT JOIN releases r ON r.id = sa.release_id
@@ -88,12 +101,31 @@ export function createAnalyticsRouter(pool: pg.Pool) {
     const id = c.req.param('id');
     if (!UUID_RE.test(id)) return c.json({ error: 'Invalid alert id' }, 400);
 
+    const lookup = await pool.query<{ project_id: string }>(
+      `SELECT project_id FROM spike_alerts WHERE id = $1`,
+      [id],
+    );
+    if (!lookup.rows[0]) return c.json({ error: 'Alert not found' }, 404);
+
+    const guard = await assertProjectRole(pool, c, lookup.rows[0].project_id, 'member');
+    if (!guard.ok) return guard.response;
+
     const res = await pool.query(
       `UPDATE spike_alerts SET acknowledged = TRUE WHERE id = $1
        RETURNING id, acknowledged`,
       [id],
     );
-    if (!res.rows[0]) return c.json({ error: 'Alert not found' }, 404);
+
+    const user = c.get('user');
+    await writeAuditLog(pool, {
+      projectId: lookup.rows[0].project_id,
+      userId: user.id,
+      actorEmail: user.email,
+      action: 'alert.acknowledged',
+      targetType: 'spike_alert',
+      targetId: id,
+    });
+
     return c.json({ alert: res.rows[0] });
   });
 

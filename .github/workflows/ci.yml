@@ -45,15 +45,40 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Typecheck all workspaces
+      - name: Typecheck all 5 workspaces
         run: npm run typecheck
 
-      - name: Build all workspaces (including <10KB widget budget check)
+      - name: Build all workspaces (including strict <10KB gzip Widget SDK budget)
         run: npm run build
 
-      - name: Run unit + pgvector/Redis integration tests
+      - name: Run Layers 1-4 (Unit, Shadow DOM/React, Postgres/pgvector/Redis Integration, Concurrency Stress) + Coverage
         env:
           RUN_INTEGRATION: "true"
           DATABASE_URL: postgresql://pulsebox:pulsebox_dev@localhost:5433/pulsebox
           REDIS_URL: redis://localhost:6380
-        run: npm test
+          JWT_SECRET: pulsebox-ci-test-secret
+        run: npm run test:coverage
+
+      - name: Install Playwright Chromium for Layer 5 Real-Browser E2E
+        run: npx playwright-core install chromium --with-deps
+
+      - name: Run Layer 5 Real Chromium Browser E2E
+        env:
+          DATABASE_URL: postgresql://pulsebox:pulsebox_dev@localhost:5433/pulsebox
+          REDIS_URL: redis://localhost:6380
+          API_PORT: "4000"
+          PUBLIC_API_URL: http://localhost:4000
+          JWT_SECRET: pulsebox-ci-test-secret
+          AI_PROVIDER: local
+        run: |
+          set -e
+          npm run db:migrate
+          npm run db:seed
+          node apps/api/dist/index.js > /tmp/ci-api.log 2>&1 &
+          API_PID=$!
+          node apps/worker/dist/index.js > /tmp/ci-worker.log 2>&1 &
+          WORKER_PID=$!
+          (cd apps/web && npx vite --port 5173 --strictPort) > /tmp/ci-web.log 2>&1 &
+          WEB_PID=$!
+          trap "kill $API_PID $WORKER_PID $WEB_PID 2>/dev/null || true" EXIT
+          npm run test:e2e

@@ -3,32 +3,70 @@ import {
   Activity,
   AlertTriangle,
   BellRing,
+  Building2,
   CheckCircle2,
   Code2,
+  Cpu,
+  ExternalLink,
   Layers,
+  LogOut,
+  MessageSquare,
   Plus,
+  Radio,
   RefreshCw,
+  Rocket,
   Search,
+  Settings,
+  ShieldCheck,
   Sparkles,
+  Users,
+  Webhook,
 } from 'lucide-react';
 import {
   api,
+  canRole,
+  tokenStore,
   type AnalyticsResponse,
+  type AuthUser,
   type ClusterItem,
   type HealthResponse,
   type ProjectItem,
+  type ProjectMember,
 } from './lib/api.js';
 import { CategoryBadge, ImpactMeter, SentimentChip } from './components/badges.js';
+import { AuthPage } from './components/AuthPage.js';
+import { PublicRoadmap } from './components/PublicRoadmap.js';
 import { SentimentChart } from './components/SentimentChart.js';
 import { ClusterDrawer } from './components/ClusterDrawer.js';
 import { SemanticSearch } from './components/SemanticSearch.js';
+import { ReleasesView } from './components/ReleasesView.js';
+import { WebhooksAlertsView } from './components/WebhooksAlertsView.js';
+import { QueueOpsView } from './components/QueueOpsView.js';
+import { SettingsView } from './components/SettingsView.js';
 import { WidgetPlayground } from './components/WidgetPlayground.js';
 
-type Tab = 'overview' | 'search' | 'playground';
+type Tab = 'overview' | 'search' | 'releases' | 'webhooks' | 'ops' | 'settings' | 'playground';
+
+function getPublicSlugFromPath(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/p\/([^/]+)\/?$/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
 
 export function App() {
+  const publicSlug = getPublicSlugFromPath();
+  if (publicSlug) {
+    return <PublicRoadmap slug={publicSlug} />;
+  }
+  return <DashboardApp />;
+}
+
+function DashboardApp() {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [members, setMembers] = useState<ProjectMember[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [clusters, setClusters] = useState<ClusterItem[]>([]);
@@ -36,12 +74,34 @@ export function App() {
   const [catFilter, setCatFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [lastLiveEvent, setLastLiveEvent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
 
+  // Check existing JWT session on boot
+  useEffect(() => {
+    const token = tokenStore.getAccess();
+    if (!token) {
+      setAuthChecked(true);
+      setLoading(false);
+      return;
+    }
+    api
+      .me()
+      .then((res) => setUser(res.user))
+      .catch(() => {
+        tokenStore.clear();
+        setUser(null);
+      })
+      .finally(() => setAuthChecked(true));
+  }, []);
+
   const loadBootstrap = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
     try {
       const [projRes, healthRes] = await Promise.all([
         api.listProjects(),
@@ -60,36 +120,100 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user]);
 
   const loadProjectData = useCallback(async () => {
-    if (!activeProjectId) return;
+    if (!user || !activeProjectId) return;
     try {
-      const [analyticsRes, clustersRes] = await Promise.all([
+      const [analyticsRes, clustersRes, membersRes] = await Promise.all([
         api.getAnalytics(activeProjectId),
         api.listClusters(activeProjectId, {
           category: catFilter,
           status: statusFilter,
           sort: 'impact',
         }),
+        api.listMembers(activeProjectId).catch(() => ({ members: [] })),
       ]);
       setAnalytics(analyticsRes);
       setClusters(clustersRes.clusters);
+      setMembers(membersRes.members);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load project analytics');
     }
-  }, [activeProjectId, catFilter, statusFilter]);
+  }, [user, activeProjectId, catFilter, statusFilter]);
 
   useEffect(() => {
-    void loadBootstrap();
-  }, [loadBootstrap]);
+    if (user) {
+      void loadBootstrap();
+    }
+  }, [user, loadBootstrap]);
 
   useEffect(() => {
-    void loadProjectData();
-  }, [loadProjectData]);
+    if (user && activeProjectId) {
+      void loadProjectData();
+    }
+  }, [user, activeProjectId, loadProjectData]);
+
+  // Live SSE EventSource over Redis Pub/Sub
+  useEffect(() => {
+    if (!user || !activeProjectId || typeof EventSource === 'undefined') {
+      setSseConnected(false);
+      return;
+    }
+
+    const es = new EventSource(api.getStreamUrl(activeProjectId));
+    es.addEventListener('connected', () => setSseConnected(true));
+
+    const handleLiveUpdate = (eventType: string) => () => {
+      setLastLiveEvent(`${eventType} @ ${new Date().toLocaleTimeString()}`);
+      void loadProjectData();
+    };
+
+    const events = [
+      'feedback.queued',
+      'feedback.processed',
+      'cluster.updated',
+      'spike.triggered',
+      'webhook.delivered',
+      'recluster.completed',
+    ];
+    for (const ev of events) {
+      es.addEventListener(ev, handleLiveUpdate(ev));
+    }
+
+    es.onerror = () => setSseConnected(false);
+
+    return () => {
+      es.close();
+      setSseConnected(false);
+    };
+  }, [user, activeProjectId, loadProjectData]);
+
+  const handleLogout = () => {
+    tokenStore.clear();
+    setUser(null);
+    setProjects([]);
+    setActiveProjectId('');
+    setAnalytics(null);
+    setClusters([]);
+    setSelectedClusterId(null);
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#090d16] text-slate-400 flex items-center justify-center text-sm">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthPage onAuthenticated={(u) => setUser(u)} />;
+  }
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
   const activeAlerts = (analytics?.alerts || []).filter((a) => !a.acknowledged);
+  const canWrite = canRole(activeProject?.myRole, 'member');
 
   const handleAcknowledge = async (alertId: string) => {
     await api.acknowledgeAlert(alertId);
@@ -106,11 +230,21 @@ export function App() {
     setActiveProjectId(res.project.id);
   };
 
+  const navTabs = [
+    { id: 'overview', label: 'Clusters & Analytics', icon: Layers },
+    { id: 'search', label: 'Hybrid Search & Export', icon: Search },
+    { id: 'releases', label: 'Releases & Diff', icon: Rocket },
+    { id: 'webhooks', label: 'Alerts & Webhooks', icon: Webhook },
+    { id: 'ops', label: 'Queue & DLQ', icon: Cpu },
+    { id: 'settings', label: 'Settings & RBAC', icon: Settings },
+    { id: 'playground', label: 'Widget Playground', icon: Code2 },
+  ] as const;
+
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100">
       {/* Top Navbar */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090d16]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-400">
               <Activity className="h-4 w-4" />
@@ -118,22 +252,32 @@ export function App() {
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-semibold tracking-tight text-white">PulseBox</span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                  v1.0
+                <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                  v2.0
                 </span>
+                {sseConnected && (
+                  <span
+                    data-testid="live-sse-badge"
+                    title={lastLiveEvent || 'Real-time Redis Pub/Sub SSE connected'}
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
+                  >
+                    <Radio className="h-2.5 w-2.5 animate-pulse" /> LIVE SSE
+                  </span>
+                )}
               </div>
               <p className="text-[11px] text-slate-400">
-                Feedback Intelligence &amp; pgvector Clustering
+                Feedback Intelligence · Hybrid RRF · Real-Time Triage
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {projects.length > 0 && (
               <select
+                aria-label="Active project"
                 value={activeProjectId}
                 onChange={(e) => setActiveProjectId(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-100"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-100"
               >
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -141,6 +285,17 @@ export function App() {
                   </option>
                 ))}
               </select>
+            )}
+
+            {activeProject?.publicRoadmapEnabled && (
+              <a
+                href={`/p/${activeProject.slug}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-slate-800"
+              >
+                Roadmap <ExternalLink className="h-3 w-3" />
+              </a>
             )}
 
             <button
@@ -157,36 +312,42 @@ export function App() {
                 void loadBootstrap();
                 void loadProjectData();
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
               title="Refresh data"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
 
-            {health && (
-              <div className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] text-emerald-300">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                pgvector {health.pgvector} · Redis {health.redis}
-              </div>
-            )}
+            <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-xs">
+              <span className="text-slate-200 font-medium">{user.name}</span>
+              {activeProject?.myRole && (
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-emerald-300">
+                  {activeProject.myRole}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Sign out"
+                className="text-slate-400 hover:text-rose-300"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Sub-navigation tabs */}
-        <div className="mx-auto flex max-w-7xl items-center gap-1 px-5 border-t border-slate-800/60">
-          {[
-            { id: 'overview', label: 'Cluster Triage & Analytics', icon: Layers },
-            { id: 'search', label: 'Semantic Search (pgvector)', icon: Search },
-            { id: 'playground', label: 'Live Widget Playground & Embed', icon: Code2 },
-          ].map((item) => {
+        <div className="mx-auto flex max-w-7xl items-center gap-1 overflow-x-auto px-5 border-t border-slate-800/60">
+          {navTabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id as Tab)}
-                className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-medium transition-colors ${
+                onClick={() => setTab(item.id)}
+                className={`shrink-0 inline-flex items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition-colors ${
                   active
                     ? 'border-emerald-400 text-emerald-300'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -238,7 +399,22 @@ export function App() {
 
         {loading && (
           <div className="py-16 text-center text-sm text-slate-400">
-            Connecting to PulseBox Intelligence API...
+            Loading PulseBox workspace...
+          </div>
+        )}
+
+        {!loading && !activeProject && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-10 text-center space-y-3">
+            <p className="text-sm text-slate-300">
+              You don&apos;t belong to any project yet. Create your first project to get started!
+            </p>
+            <button
+              type="button"
+              onClick={() => setCreatingProject(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+            >
+              <Plus className="h-3.5 w-3.5" /> Create First Project
+            </button>
           </div>
         )}
 
@@ -264,7 +440,8 @@ export function App() {
                           )}
                         </div>
                         <p className="mt-0.5 font-mono text-xs text-rose-300/90">
-                          {alert.currentCount} reports in window vs {alert.baselineMean} baseline ({alert.ratio}x, Z={alert.zScore})
+                          {alert.currentCount} reports in window vs {alert.baselineMean} baseline (
+                          {alert.ratio}x, Z={alert.zScore})
                         </p>
                       </div>
                     </div>
@@ -278,13 +455,15 @@ export function App() {
                           Inspect Cluster
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => void handleAcknowledge(alert.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Ack
-                      </button>
+                      {canWrite && (
+                        <button
+                          type="button"
+                          onClick={() => void handleAcknowledge(alert.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Ack
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -292,7 +471,7 @@ export function App() {
             )}
 
             {/* KPI Strip */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
                 <div className="text-xs text-slate-400">Total Feedbacks</div>
                 <div className="mt-1.5 flex items-baseline justify-between">
@@ -325,18 +504,32 @@ export function App() {
                       ? `+${analytics.kpi.avgSentiment.toFixed(2)}`
                       : analytics.kpi.avgSentiment.toFixed(2)}
                   </span>
-                  <span className="text-xs text-slate-500">scale -1..+1</span>
+                  <span className="text-xs text-slate-500">-1..+1</span>
                 </div>
               </div>
 
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                <div className="text-xs text-slate-400">With Runtime Crash Logs</div>
+                <div className="text-xs text-slate-400">Crash Stack Traces</div>
                 <div className="mt-1.5 flex items-baseline justify-between">
                   <span className="font-mono text-2xl font-bold text-rose-300">
                     {analytics.kpi.withRuntimeErrors}
                   </span>
                   <span className="text-xs text-rose-400/80">
-                    {analytics.kpi.activeSpikes} active spike{analytics.kpi.activeSpikes === 1 ? '' : 's'}
+                    {analytics.kpi.activeSpikes} spike{analytics.kpi.activeSpikes === 1 ? '' : 's'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                <div className="text-xs text-slate-400 flex items-center gap-1">
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> PII Redacted
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between">
+                  <span className="font-mono text-2xl font-bold text-emerald-300">
+                    {analytics.kpi.piiRedactedCount ?? 0}
+                  </span>
+                  <span className="text-xs text-slate-500">
+                    {analytics.kpi.failedCount ?? 0} DLQ
                   </span>
                 </div>
               </div>
@@ -351,7 +544,7 @@ export function App() {
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-4 w-4 text-emerald-400" />
                   <h3 className="text-sm font-semibold text-white">
-                    AI Semantic Clusters (Ranked by Impact Score)
+                    AI Semantic Clusters (Ranked by Impact Score v2)
                   </h3>
                 </div>
                 <div className="flex items-center gap-2">
@@ -385,7 +578,8 @@ export function App() {
               <div className="divide-y divide-slate-800/80">
                 {clusters.length === 0 ? (
                   <div className="px-5 py-10 text-center text-sm text-slate-500">
-                    No clusters match current filters. Try submitting feedback in the Live Widget Playground.
+                    No clusters match current filters. Try submitting feedback in the Widget
+                    Playground.
                   </div>
                 ) : (
                   clusters.map((cluster) => (
@@ -405,9 +599,19 @@ export function App() {
                               <AlertTriangle className="h-3 w-3" /> SPIKE
                             </span>
                           )}
-                          {(cluster.withErrorsCount ?? 0) > 0 && (
-                            <span className="font-mono text-[11px] text-rose-300">
-                              {cluster.withErrorsCount} w/ stack trace
+                          {(cluster.enterpriseCount ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded bg-violet-500/15 border border-violet-500/30 px-1.5 py-0.5 font-mono text-[10px] text-violet-300">
+                              <Building2 className="h-3 w-3" /> {cluster.enterpriseCount} Ent
+                            </span>
+                          )}
+                          {cluster.publicVisible && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                              Public ▲{cluster.upvoteCount ?? 0}
+                            </span>
+                          )}
+                          {(cluster.commentsCount ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                              <MessageSquare className="h-3 w-3" /> {cluster.commentsCount}
                             </span>
                           )}
                         </div>
@@ -415,13 +619,13 @@ export function App() {
                         <p className="text-xs text-slate-400 line-clamp-1">{cluster.summary}</p>
                       </div>
 
-                      <div className="flex items-center gap-6">
+                      <div className="flex items-center gap-5">
                         <div className="text-right">
                           <div className="font-mono text-sm font-semibold text-white">
                             {cluster.feedbackCount}
                           </div>
-                          <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                            Reports
+                          <div className="inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider text-slate-500">
+                            <Users className="h-2.5 w-2.5" /> {cluster.uniqueUsersCount ?? cluster.feedbackCount}u
                           </div>
                         </div>
 
@@ -454,6 +658,36 @@ export function App() {
           />
         )}
 
+        {!loading && activeProject && tab === 'releases' && (
+          <ReleasesView
+            projectId={activeProject.id}
+            myRole={activeProject.myRole}
+            onSelectCluster={(cid) => setSelectedClusterId(cid)}
+          />
+        )}
+
+        {!loading && activeProject && tab === 'webhooks' && (
+          <WebhooksAlertsView
+            project={activeProject}
+            onProjectUpdated={() => void loadBootstrap()}
+          />
+        )}
+
+        {!loading && activeProject && tab === 'ops' && (
+          <QueueOpsView
+            project={activeProject}
+            health={health}
+            onRefreshGlobal={() => {
+              void loadBootstrap();
+              void loadProjectData();
+            }}
+          />
+        )}
+
+        {!loading && activeProject && tab === 'settings' && (
+          <SettingsView project={activeProject} onProjectUpdated={() => void loadBootstrap()} />
+        )}
+
         {!loading && activeProject && tab === 'playground' && (
           <WidgetPlayground
             project={activeProject}
@@ -468,6 +702,8 @@ export function App() {
       <ClusterDrawer
         clusterId={selectedClusterId}
         allClusters={clusters}
+        members={members}
+        myRole={activeProject?.myRole}
         onClose={() => setSelectedClusterId(null)}
         onUpdated={() => void loadProjectData()}
       />

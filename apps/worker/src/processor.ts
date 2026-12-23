@@ -1,9 +1,13 @@
 import type pg from 'pg';
-import type {
-  AIAnalysisResult,
-  FeedbackAnalysisJobData,
-  FeedbackCategory,
-  FeedbackContext,
+import type { Queue } from 'bullmq';
+import type { Redis } from 'ioredis';
+import {
+  PUBSUB_CHANNEL_PREFIX,
+  type AIAnalysisResult,
+  type FeedbackAnalysisJobData,
+  type FeedbackCategory,
+  type FeedbackContext,
+  type WebhookDeliveryJobData,
 } from '@pulsebox/shared';
 import type { AIProvider } from './ai/types.js';
 import type { WorkerConfig } from './config.js';
@@ -20,11 +24,17 @@ export type ProcessFeedbackResult =
       spikeAlert: TriggeredSpikeAlert | null;
     };
 
+export interface ProcessorInfra {
+  redis?: Redis | null;
+  webhookQueue?: Queue<WebhookDeliveryJobData>;
+}
+
 export async function processFeedbackJob(
   pool: pg.Pool,
   ai: AIProvider,
   config: WorkerConfig,
   jobData: FeedbackAnalysisJobData,
+  infra?: ProcessorInfra,
 ): Promise<ProcessFeedbackResult> {
   const fbRes = await pool.query<{
     id: string;
@@ -51,7 +61,6 @@ export async function processFeedbackJob(
   }
 
   try {
-    // 1. Classify + Sentiment + Urgency + Embed
     const [analysis, embedding] = await Promise.all([
       ai.analyzeFeedback({
         text: feedback.raw_text,
@@ -62,7 +71,6 @@ export async function processFeedbackJob(
       ai.embedText(feedback.raw_text),
     ]);
 
-    // 2. Incremental pgvector semantic clustering with FOR UPDATE centroid locking
     const clusterResult = await assignToSemanticCluster(pool, {
       feedbackId: feedback.id,
       projectId: feedback.project_id,
@@ -72,7 +80,6 @@ export async function processFeedbackJob(
       similarityThreshold: config.clusterSimilarityThreshold,
     });
 
-    // 3. Rolling-window Z-score post-release spike detection
     const spikeAlert = await checkAndRecordSpike(pool, {
       projectId: feedback.project_id,
       clusterId: clusterResult.clusterId,
@@ -82,7 +89,44 @@ export async function processFeedbackJob(
       windowMinutes: config.spikeWindowMinutes,
       minEvents: config.spikeMinEvents,
       zThreshold: config.spikeZThreshold,
+      webhookQueue: infra?.webhookQueue,
     });
+
+    if (infra?.redis) {
+      const channel = `${PUBSUB_CHANNEL_PREFIX}${feedback.project_id}`;
+      await infra.redis
+        .publish(
+          channel,
+          JSON.stringify({
+            type: 'feedback.processed',
+            projectId: feedback.project_id,
+            timestamp: new Date().toISOString(),
+            data: {
+              feedbackId: feedback.id,
+              clusterId: clusterResult.clusterId,
+              clusterTitle: clusterResult.clusterTitle,
+              createdNew: clusterResult.createdNew,
+              impactScore: clusterResult.impactScore,
+              category: analysis.category,
+            },
+          }),
+        )
+        .catch(() => {});
+
+      if (spikeAlert) {
+        await infra.redis
+          .publish(
+            channel,
+            JSON.stringify({
+              type: 'spike.triggered',
+              projectId: feedback.project_id,
+              timestamp: new Date().toISOString(),
+              data: spikeAlert,
+            }),
+          )
+          .catch(() => {});
+      }
+    }
 
     return {
       skipped: false,

@@ -15,18 +15,22 @@ async function main() {
     await runSeed(pool, false);
   }
 
-  const { redis, feedbackQueue } = createQueueClient(config.redisUrl);
-  const app = createApp({ pool, redis, feedbackQueue, config });
+  const { redis, feedbackQueue, webhookQueue, reclusterQueue } = createQueueClient(config.redisUrl);
+  const app = createApp({ pool, redis, feedbackQueue, webhookQueue, reclusterQueue, config });
 
   const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
-    console.log(`[pulsebox-api] Listening on http://localhost:${info.port}`);
+    console.log(`[pulsebox-api] v2.0 listening on http://localhost:${info.port}`);
     console.log(`[pulsebox-api] Docs: http://localhost:${info.port}/docs`);
     console.log(`[pulsebox-api] Widget SDK: http://localhost:${info.port}/sdk/pulsebox.js`);
   });
 
   const shutdown = async () => {
     server.close();
-    await feedbackQueue.close();
+    await Promise.all([
+      feedbackQueue.close(),
+      webhookQueue.close(),
+      reclusterQueue.close(),
+    ]);
     await redis.quit();
     await pool.end();
     process.exit(0);

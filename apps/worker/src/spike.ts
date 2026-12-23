@@ -1,5 +1,11 @@
 import type pg from 'pg';
-import { detectSpike, type FeedbackCategory } from '@pulsebox/shared';
+import type { Queue } from 'bullmq';
+import {
+  detectSpike,
+  type FeedbackCategory,
+  type WebhookDeliveryJobData,
+  type WebhookFormat,
+} from '@pulsebox/shared';
 
 export interface SpikeCheckParams {
   projectId: string;
@@ -10,6 +16,7 @@ export interface SpikeCheckParams {
   windowMinutes: number;
   minEvents: number;
   zThreshold: number;
+  webhookQueue?: Queue<WebhookDeliveryJobData>;
 }
 
 export interface TriggeredSpikeAlert {
@@ -20,11 +27,12 @@ export interface TriggeredSpikeAlert {
   currentCount: number;
   baselineMean: number;
   releaseVersion?: string | null;
+  webhookDeliveryId?: string | null;
 }
 
 /**
- * Evaluates rolling-window feedback velocity for the affected cluster and fires a
- * post-release spike alert (with cooldown deduplication & optional webhook delivery).
+ * Evaluates rolling-window feedback velocity against per-project alert_rules (or fallback config),
+ * records deduplicated spike alerts, and enqueues reliable HMAC-signed webhook delivery jobs.
  */
 export async function checkAndRecordSpike(
   pool: pg.Pool,
@@ -34,20 +42,48 @@ export async function checkAndRecordSpike(
     return null;
   }
 
-  // Cooldown: skip if an unacknowledged alert was already fired for this cluster within the current window
+  // Resolve matching enabled project alert rule (if any)
+  const ruleRes = await pool.query<{
+    id: string;
+    categories: string[];
+    window_minutes: number;
+    min_events: number;
+    z_threshold: number;
+  }>(
+    `SELECT id, categories, window_minutes, min_events, z_threshold
+     FROM alert_rules
+     WHERE project_id = $1 AND enabled = TRUE
+     ORDER BY created_at ASC`,
+    [params.projectId],
+  );
+
+  const matchingRule = ruleRes.rows.find((r) =>
+    Array.isArray(r.categories) ? r.categories.includes(params.category) : true,
+  );
+
+  // If project explicitly defines rules and none match this category, skip
+  if (ruleRes.rows.length > 0 && !matchingRule) {
+    return null;
+  }
+
+  const windowMinutes = matchingRule?.window_minutes ?? params.windowMinutes;
+  const minEvents = matchingRule?.min_events ?? params.minEvents;
+  const zThreshold = matchingRule?.z_threshold ?? params.zThreshold;
+  const ruleId = matchingRule?.id ?? null;
+
+  // Cooldown: skip if an alert was already fired for this cluster within the active window
   const recentAlert = await pool.query<{ id: string }>(
     `SELECT id FROM spike_alerts
      WHERE project_id = $1
        AND cluster_id = $2
        AND triggered_at >= NOW() - ($3 * INTERVAL '1 minute')
      LIMIT 1`,
-    [params.projectId, params.clusterId, params.windowMinutes],
+    [params.projectId, params.clusterId, windowMinutes],
   );
   if (recentAlert.rows.length > 0) {
     return null;
   }
 
-  // Bucket counts across the last 13 rolling windows (bucket 0 = current window, buckets 1..12 = baseline)
   const bucketsRes = await pool.query<{ bucket: number; cnt: number }>(
     `SELECT FLOOR(EXTRACT(EPOCH FROM (NOW() - created_at)) / ($3 * 60))::int AS bucket,
             COUNT(*)::int AS cnt
@@ -56,7 +92,7 @@ export async function checkAndRecordSpike(
        AND cluster_id = $2
        AND created_at >= NOW() - (($3 * 13) * INTERVAL '1 minute')
      GROUP BY bucket`,
-    [params.projectId, params.clusterId, params.windowMinutes],
+    [params.projectId, params.clusterId, windowMinutes],
   );
 
   const countByBucket = new Map<number, number>();
@@ -73,15 +109,14 @@ export async function checkAndRecordSpike(
   const detection = detectSpike({
     currentWindowCount,
     baselineCounts,
-    minEvents: params.minEvents,
-    zThreshold: params.zThreshold,
+    minEvents,
+    zThreshold,
   });
 
   if (!detection.isSpike) {
     return null;
   }
 
-  // Correlate with matching appVersion or most recent release within 72h
   let releaseId: string | null = null;
   let releaseVersion: string | null = null;
 
@@ -113,67 +148,90 @@ export async function checkAndRecordSpike(
     ? `${params.category.toUpperCase()} spike after ${releaseVersion}: ${params.clusterTitle}`
     : `${params.category.toUpperCase()} velocity spike: ${params.clusterTitle}`;
 
-  // Optional webhook dispatch
-  let webhookDelivered = false;
-  const projRes = await pool.query<{ webhook_url: string | null; name: string }>(
-    `SELECT webhook_url, name FROM projects WHERE id = $1`,
-    [params.projectId],
-  );
-  const webhookUrl = projRes.rows[0]?.webhook_url;
-
-  if (webhookUrl) {
-    try {
-      const resp = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          event: 'pulsebox.spike_detected',
-          project: projRes.rows[0]?.name,
-          clusterId: params.clusterId,
-          releaseVersion,
-          title,
-          metrics: {
-            currentCount: currentWindowCount,
-            baselineMean: detection.baselineMean,
-            zScore: detection.zScore,
-            ratio: detection.ratio,
-          },
-          triggeredAt: new Date().toISOString(),
-        }),
-        signal: AbortSignal.timeout(5000),
-      });
-      webhookDelivered = resp.ok;
-    } catch {
-      webhookDelivered = false;
-    }
-  }
-
   const insertRes = await pool.query<{ id: string }>(
     `INSERT INTO spike_alerts
-      (project_id, cluster_id, release_id, title, category, baseline_mean, current_count, z_score, ratio, webhook_delivered)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      (project_id, cluster_id, release_id, rule_id, title, category, baseline_mean, current_count, z_score, ratio, webhook_delivered)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE)
      RETURNING id`,
     [
       params.projectId,
       params.clusterId,
       releaseId,
+      ruleId,
       title,
       params.category,
       detection.baselineMean,
       currentWindowCount,
       detection.zScore,
       detection.ratio,
-      webhookDelivered,
     ],
   );
+  const alertId = insertRes.rows[0]!.id;
+
+  // Enqueue reliable HMAC-signed webhook delivery onto BullMQ queue
+  let webhookDeliveryId: string | null = null;
+  const projRes = await pool.query<{
+    name: string;
+    webhook_url: string | null;
+    webhook_secret: string;
+    webhook_format: WebhookFormat;
+  }>(
+    `SELECT name, webhook_url, webhook_secret, webhook_format FROM projects WHERE id = $1`,
+    [params.projectId],
+  );
+  const proj = projRes.rows[0];
+
+  if (proj?.webhook_url) {
+    const payload = {
+      event: 'pulsebox.spike_detected' as const,
+      projectId: params.projectId,
+      projectName: proj.name,
+      clusterId: params.clusterId,
+      releaseVersion,
+      title,
+      category: params.category,
+      metrics: {
+        currentCount: currentWindowCount,
+        baselineMean: detection.baselineMean,
+        zScore: detection.zScore,
+        ratio: detection.ratio,
+      },
+      triggeredAt: new Date().toISOString(),
+    };
+
+    const delIns = await pool.query<{ id: string }>(
+      `INSERT INTO webhook_deliveries (project_id, alert_id, event_type, target_url, format, payload_json, status)
+       VALUES ($1, $2, 'pulsebox.spike_detected', $3, $4, $5::jsonb, 'queued')
+       RETURNING id`,
+      [params.projectId, alertId, proj.webhook_url, proj.webhook_format, JSON.stringify(payload)],
+    );
+    webhookDeliveryId = delIns.rows[0]!.id;
+
+    if (params.webhookQueue) {
+      await params.webhookQueue.add(
+        'deliver-webhook',
+        {
+          deliveryId: webhookDeliveryId,
+          projectId: params.projectId,
+          alertId,
+          url: proj.webhook_url,
+          format: proj.webhook_format,
+          secret: proj.webhook_secret,
+          payload,
+        },
+        { jobId: `wh_${webhookDeliveryId}` },
+      );
+    }
+  }
 
   return {
-    id: insertRes.rows[0]!.id,
+    id: alertId,
     title,
     zScore: detection.zScore,
     ratio: detection.ratio,
     currentCount: currentWindowCount,
     baselineMean: detection.baselineMean,
     releaseVersion,
+    webhookDeliveryId,
   };
 }

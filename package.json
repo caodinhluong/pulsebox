@@ -1,8 +1,8 @@
 {
   "name": "pulsebox",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Lightweight embeddable feedback widget (<10KB Shadow DOM) with pgvector semantic clustering and post-release spike detection.",
+  "description": "Production-grade embeddable feedback widget (<10KB Shadow DOM) with Hybrid RRF (pgvector + FTS) search, RBAC, HMAC webhooks, live SSE, and Public Roadmap.",
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -12,6 +12,12 @@
     "build:widget": "npm run build -w @pulsebox/shared && npm run build -w @pulsebox/widget",
     "typecheck": "npm run typecheck -w @pulsebox/shared && npm run typecheck -w @pulsebox/widget && npm run typecheck -w @pulsebox/api && npm run typecheck -w @pulsebox/worker && npm run typecheck -w @pulsebox/web",
     "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:dom": "vitest run tests/dom",
+    "test:integration": "RUN_INTEGRATION=true vitest run tests/integration --fileParallelism=false",
+    "test:stress": "RUN_INTEGRATION=true vitest run tests/stress --fileParallelism=false",
+    "test:e2e": "tsx tests/e2e/pulsebox.e2e.ts",
+    "test:coverage": "RUN_INTEGRATION=true vitest run --coverage --fileParallelism=false",
     "test:watch": "vitest",
     "db:migrate": "npm run db:migrate -w @pulsebox/api",
     "db:seed": "npm run db:seed -w @pulsebox/api",
@@ -23,7 +29,12 @@
     "infra:down": "docker compose down"
   },
   "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
     "@types/node": "^22.10.2",
+    "@vitest/coverage-v8": "^2.1.8",
+    "happy-dom": "^20.8.9",
+    "playwright-core": "^1.58.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"

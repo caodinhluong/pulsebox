@@ -5,11 +5,14 @@ import {
   localAnalyzeFeedback,
   localEmbedText,
   updateRunningCentroid,
+  type BreadcrumbEntry,
+  type CustomerPlan,
   type FeedbackCategory,
   type FeedbackContext,
   type UrgencyLevel,
 } from '@pulsebox/shared';
 import { loadConfig } from '../config.js';
+import { hashPassword } from '../lib/auth.js';
 import { runMigrations } from './migrate.js';
 
 interface SeedFeedbackSpec {
@@ -20,12 +23,15 @@ interface SeedFeedbackSpec {
   hoursAgo: number;
   appVersion: string;
   pathname: string;
+  endUserId: string;
+  endUserPlan: CustomerPlan;
   hintCategory?: FeedbackCategory;
   consoleErrors?: FeedbackContext['consoleErrors'];
+  breadcrumbs?: BreadcrumbEntry[];
 }
 
 const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
-  // Cluster 1: Checkout Stripe 500 regression on v2.4.0 (SPIKE!)
+  // Cluster 1: Checkout Stripe 500 regression on v2.4.0 (SPIKE! Heavy enterprise impact!)
   {
     clusterKey: 'checkout',
     clusterTitle: 'Checkout payment failures & 500 crash on Stripe submit',
@@ -34,6 +40,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 0.4,
     appVersion: 'v2.4.0',
     pathname: '/checkout/payment',
+    endUserId: 'usr_ent_01',
+    endUserPlan: 'enterprise',
     hintCategory: 'bug',
     consoleErrors: [
       {
@@ -45,6 +53,11 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
         timestamp: new Date(Date.now() - 25 * 60_000).toISOString(),
       },
     ],
+    breadcrumbs: [
+      { type: 'navigation', message: 'Navigated to /checkout/payment', timestamp: new Date(Date.now() - 26 * 60_000).toISOString() },
+      { type: 'click', message: 'Clicked "Pay $249.00"', timestamp: new Date(Date.now() - 25.5 * 60_000).toISOString() },
+      { type: 'fetch', message: 'POST /api/payments/intent -> 500', status: 500, durationMs: 412, timestamp: new Date(Date.now() - 25 * 60_000).toISOString() },
+    ],
   },
   {
     clusterKey: 'checkout',
@@ -54,6 +67,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 0.9,
     appVersion: 'v2.4.0',
     pathname: '/checkout/payment',
+    endUserId: 'usr_ent_02',
+    endUserPlan: 'enterprise',
     hintCategory: 'bug',
     consoleErrors: [
       {
@@ -61,6 +76,9 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
         message: 'HttpError: POST /api/payments/intent failed with status 500',
         timestamp: new Date(Date.now() - 55 * 60_000).toISOString(),
       },
+    ],
+    breadcrumbs: [
+      { type: 'fetch', message: 'POST /api/payments/intent -> 500', status: 500, durationMs: 380, timestamp: new Date(Date.now() - 55 * 60_000).toISOString() },
     ],
   },
   {
@@ -71,6 +89,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 1.5,
     appVersion: 'v2.4.0',
     pathname: '/checkout',
+    endUserId: 'usr_pro_11',
+    endUserPlan: 'pro',
     hintCategory: 'bug',
     consoleErrors: [
       {
@@ -91,6 +111,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 2.1,
     appVersion: 'v2.4.0',
     pathname: '/checkout/payment',
+    endUserId: 'usr_ent_03',
+    endUserPlan: 'enterprise',
     hintCategory: 'bug',
     consoleErrors: [
       {
@@ -108,6 +130,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 2.6,
     appVersion: 'v2.4.0',
     pathname: '/checkout/payment',
+    endUserId: 'usr_pro_12',
+    endUserPlan: 'pro',
     hintCategory: 'bug',
   },
   {
@@ -118,6 +142,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 74,
     appVersion: 'v2.3.0',
     pathname: '/checkout',
+    endUserId: 'usr_free_21',
+    endUserPlan: 'free',
     hintCategory: 'bug',
   },
 
@@ -130,6 +156,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 18,
     appVersion: 'v2.3.0',
     pathname: '/analytics/revenue',
+    endUserId: 'usr_ent_04',
+    endUserPlan: 'enterprise',
     hintCategory: 'performance',
   },
   {
@@ -140,6 +168,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 42,
     appVersion: 'v2.3.0',
     pathname: '/analytics',
+    endUserId: 'usr_pro_13',
+    endUserPlan: 'pro',
     hintCategory: 'performance',
   },
   {
@@ -150,6 +180,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 96,
     appVersion: 'v2.2.0',
     pathname: '/analytics/revenue',
+    endUserId: 'usr_free_22',
+    endUserPlan: 'free',
     hintCategory: 'performance',
   },
   {
@@ -160,10 +192,12 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 145,
     appVersion: 'v2.2.0',
     pathname: '/analytics',
+    endUserId: 'usr_pro_14',
+    endUserPlan: 'pro',
     hintCategory: 'performance',
   },
 
-  // Cluster 3: Dark Mode & Custom Theme Support
+  // Cluster 3: Dark Mode & Custom Theme Support (Public Roadmap Planned!)
   {
     clusterKey: 'darkmode',
     clusterTitle: 'Dark mode & custom workspace theme support',
@@ -172,6 +206,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 12,
     appVersion: 'v2.4.0',
     pathname: '/settings/appearance',
+    endUserId: 'usr_pro_15',
+    endUserPlan: 'pro',
     hintCategory: 'feature',
   },
   {
@@ -182,6 +218,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 58,
     appVersion: 'v2.3.0',
     pathname: '/settings',
+    endUserId: 'usr_free_23',
+    endUserPlan: 'free',
     hintCategory: 'feature',
   },
   {
@@ -192,6 +230,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 120,
     appVersion: 'v2.2.0',
     pathname: '/settings/branding',
+    endUserId: 'usr_ent_05',
+    endUserPlan: 'enterprise',
     hintCategory: 'feature',
   },
   {
@@ -202,10 +242,12 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 210,
     appVersion: 'v2.1.0',
     pathname: '/dashboard',
+    endUserId: 'usr_free_24',
+    endUserPlan: 'free',
     hintCategory: 'feature',
   },
 
-  // Cluster 4: CSV / PDF Export Reporting
+  // Cluster 4: CSV / PDF Export Reporting (Public Roadmap!)
   {
     clusterKey: 'export',
     clusterTitle: 'Scheduled CSV & PDF executive report exports',
@@ -214,6 +256,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 26,
     appVersion: 'v2.3.0',
     pathname: '/reports',
+    endUserId: 'usr_ent_06',
+    endUserPlan: 'enterprise',
     hintCategory: 'feature',
   },
   {
@@ -224,6 +268,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 88,
     appVersion: 'v2.3.0',
     pathname: '/orders',
+    endUserId: 'usr_pro_16',
+    endUserPlan: 'pro',
     hintCategory: 'feature',
   },
   {
@@ -234,6 +280,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 175,
     appVersion: 'v2.2.0',
     pathname: '/reports',
+    endUserId: 'usr_pro_17',
+    endUserPlan: 'pro',
     hintCategory: 'feature',
   },
 
@@ -246,6 +294,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 31,
     appVersion: 'v2.3.0',
     pathname: '/orders',
+    endUserId: 'usr_free_25',
+    endUserPlan: 'free',
     hintCategory: 'ux',
   },
   {
@@ -256,6 +306,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 112,
     appVersion: 'v2.2.0',
     pathname: '/customers',
+    endUserId: 'usr_free_26',
+    endUserPlan: 'free',
     hintCategory: 'ux',
   },
   {
@@ -266,28 +318,34 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 240,
     appVersion: 'v2.1.0',
     pathname: '/orders',
+    endUserId: 'usr_free_27',
+    endUserPlan: 'free',
     hintCategory: 'ux',
   },
 
-  // Cluster 6: Slack / Linear Webhook Integrations
+  // Cluster 6: Slack / Linear Webhook Integrations (Public Roadmap!)
   {
     clusterKey: 'integrations',
-    clusterTitle: 'Slack, Telegram & Linear alert webhook integrations',
+    clusterTitle: 'Slack, Discord & Linear alert webhook integrations',
     text: 'Would love native Slack and Linear webhook integration when high urgency tickets arrive.',
     rating: 4,
     hoursAgo: 64,
     appVersion: 'v2.3.0',
     pathname: '/settings/webhooks',
+    endUserId: 'usr_ent_07',
+    endUserPlan: 'enterprise',
     hintCategory: 'feature',
   },
   {
     clusterKey: 'integrations',
-    clusterTitle: 'Slack, Telegram & Linear alert webhook integrations',
-    text: 'Can we connect Telegram bot notifications for realtime order alerts via webhook API?',
+    clusterTitle: 'Slack, Discord & Linear alert webhook integrations',
+    text: 'Can we connect Discord bot notifications for realtime order alerts via webhook API?',
     rating: 4,
     hoursAgo: 192,
     appVersion: 'v2.2.0',
     pathname: '/settings/integrations',
+    endUserId: 'usr_pro_18',
+    endUserPlan: 'pro',
     hintCategory: 'feature',
   },
 
@@ -300,6 +358,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 48,
     appVersion: 'v2.3.0',
     pathname: '/dashboard',
+    endUserId: 'usr_pro_19',
+    endUserPlan: 'pro',
     hintCategory: 'praise',
   },
   {
@@ -310,6 +370,8 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 80,
     appVersion: 'v2.3.0',
     pathname: '/orders',
+    endUserId: 'usr_free_28',
+    endUserPlan: 'free',
     hintCategory: 'praise',
   },
   {
@@ -320,12 +382,38 @@ const SHOPFLOW_SEEDS: SeedFeedbackSpec[] = [
     hoursAgo: 160,
     appVersion: 'v2.2.0',
     pathname: '/dashboard',
+    endUserId: 'usr_free_29',
+    endUserPlan: 'free',
     hintCategory: 'praise',
   },
 ];
 
+export async function seedDemoUsers(pool: pg.Pool): Promise<{
+  ownerId: string;
+  memberId: string;
+  viewerId: string;
+}> {
+  const demoPass = await hashPassword('pulsebox123');
+  const upsertUser = async (email: string, name: string): Promise<string> => {
+    const res = await pool.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
+       RETURNING id`,
+      [email, demoPass, name],
+    );
+    return res.rows[0]!.id;
+  };
+
+  const ownerId = await upsertUser('admin@pulsebox.dev', 'Cao Dinh Luong (Owner)');
+  const memberId = await upsertUser('member@pulsebox.dev', 'Minh Tri (Engineer)');
+  const viewerId = await upsertUser('viewer@pulsebox.dev', 'Thu Ha (PM Viewer)');
+  return { ownerId, memberId, viewerId };
+}
+
 export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
   await runMigrations(pool);
+  const { ownerId, memberId, viewerId } = await seedDemoUsers(pool);
 
   const existing = await pool.query<{ id: string }>(
     `SELECT id FROM projects WHERE public_key = $1`,
@@ -333,7 +421,17 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
   );
 
   if (existing.rows.length > 0 && !force) {
-    console.log('[pulsebox-seed] Demo data already seeded. Skipping (pass --force to reset).');
+    // Ensure demo users have membership on existing projects when upgrading v1 -> v2
+    const allProj = await pool.query<{ id: string }>(`SELECT id FROM projects`);
+    for (const p of allProj.rows) {
+      await pool.query(
+        `INSERT INTO project_members (project_id, user_id, role)
+         VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($1, $4, 'viewer')
+         ON CONFLICT (project_id, user_id) DO NOTHING`,
+        [p.id, ownerId, memberId, viewerId],
+      );
+    }
+    console.log('[pulsebox-seed] Demo data already seeded (RBAC memberships synced).');
     return;
   }
 
@@ -346,8 +444,8 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
 
   // 1. Insert Demo Projects
   const proj1Res = await pool.query<{ id: string }>(
-    `INSERT INTO projects (name, slug, public_key, allowed_origins, webhook_url)
-     VALUES ($1, $2, $3, $4::jsonb, $5)
+    `INSERT INTO projects (name, slug, public_key, allowed_origins, webhook_url, webhook_secret, webhook_format, public_roadmap_enabled)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'generic', TRUE)
      RETURNING id`,
     [
       'ShopFlow Web',
@@ -355,13 +453,14 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
       'pb_live_shopflow_demo',
       JSON.stringify(['*']),
       null,
+      'whsec_shopflow_demo_secret_2026',
     ],
   );
   const projectId = proj1Res.rows[0]!.id;
 
   const proj2Res = await pool.query<{ id: string }>(
-    `INSERT INTO projects (name, slug, public_key, allowed_origins, webhook_url)
-     VALUES ($1, $2, $3, $4::jsonb, $5)
+    `INSERT INTO projects (name, slug, public_key, allowed_origins, webhook_url, webhook_secret, webhook_format, public_roadmap_enabled)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'slack', TRUE)
      RETURNING id`,
     [
       'DevBoard Cloud',
@@ -369,9 +468,26 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
       'pb_live_devboard_demo',
       JSON.stringify(['*']),
       null,
+      'whsec_devboard_demo_secret_2026',
     ],
   );
   const proj2Id = proj2Res.rows[0]!.id;
+
+  for (const pid of [projectId, proj2Id]) {
+    await pool.query(
+      `INSERT INTO project_members (project_id, user_id, role)
+       VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($1, $4, 'viewer')
+       ON CONFLICT (project_id, user_id) DO NOTHING`,
+      [pid, ownerId, memberId, viewerId],
+    );
+  }
+
+  // Default Alert Rule for ShopFlow Web
+  await pool.query(
+    `INSERT INTO alert_rules (project_id, name, enabled, categories, window_minutes, min_events, z_threshold)
+     VALUES ($1, 'Production Bug & Latency Spike Guard', TRUE, '["bug","performance"]'::jsonb, 180, 3, 2.0)`,
+    [projectId],
+  );
 
   // 2. Insert Releases
   const releaseDefs = [
@@ -398,13 +514,16 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
     [proj2Id, hoursBefore(168), hoursBefore(24)],
   );
 
-  // 3. Seed Clusters & Feedbacks with authentic pgvector embeddings & running centroids
+  // 3. Seed Clusters & Feedbacks
   const clusterMap = new Map<
     string,
     {
       id: string;
       centroid: number[];
       count: number;
+      uniqueUsers: Set<string>;
+      enterpriseCount: number;
+      proCount: number;
       sentiments: number[];
       urgencies: Partial<Record<UrgencyLevel, number>>;
       recent24h: number;
@@ -425,6 +544,7 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
       locale: 'en-US',
       appVersion: item.appVersion,
       consoleErrors: item.consoleErrors ?? [],
+      breadcrumbs: item.breadcrumbs ?? [],
     };
     const analysis = localAnalyzeFeedback({
       text: item.text,
@@ -437,20 +557,36 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
 
     let cluster = clusterMap.get(item.clusterKey);
     if (!cluster) {
+      const isPublic = ['darkmode', 'export', 'integrations'].includes(item.clusterKey);
+      const initialUpvotes =
+        item.clusterKey === 'darkmode' ? 42 : item.clusterKey === 'export' ? 27 : item.clusterKey === 'integrations' ? 19 : 0;
+      const status =
+        item.clusterKey === 'checkout'
+          ? 'investigating'
+          : item.clusterKey === 'darkmode'
+            ? 'planned'
+            : item.clusterKey === 'integrations'
+              ? 'resolved'
+              : 'open';
+
       const cRes = await pool.query<{ id: string }>(
         `INSERT INTO feedback_clusters
-          (project_id, title, summary, category, status, centroid, feedback_count, avg_sentiment, impact_score, tags, first_seen_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, $5, $6::vector, 1, $7, 50, $8::jsonb, $9, $9)
+          (project_id, title, summary, category, status, centroid, feedback_count, unique_users_count, enterprise_count, avg_sentiment, impact_score, tags, assignee_id, public_visible, upvote_count, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6::vector, 1, 1, $7, $8, 50, $9::jsonb, $10, $11, $12, $13, $13)
          RETURNING id`,
         [
           projectId,
           item.clusterTitle,
           analysis.summary,
           analysis.category,
-          item.clusterKey === 'checkout' ? 'investigating' : item.clusterKey === 'darkmode' ? 'planned' : 'open',
+          status,
           formatPgVector(embedding),
+          item.endUserPlan === 'enterprise' ? 1 : 0,
           analysis.sentimentScore,
           JSON.stringify(analysis.tags),
+          item.clusterKey === 'checkout' ? memberId : null,
+          isPublic,
+          initialUpvotes,
           createdDate.toISOString(),
         ],
       );
@@ -458,6 +594,9 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
         id: cRes.rows[0]!.id,
         centroid: embedding,
         count: 1,
+        uniqueUsers: new Set([item.endUserId]),
+        enterpriseCount: item.endUserPlan === 'enterprise' ? 1 : 0,
+        proCount: item.endUserPlan === 'pro' ? 1 : 0,
         sentiments: [analysis.sentimentScore],
         urgencies: { [analysis.urgency]: 1 },
         recent24h: item.hoursAgo <= 24 ? 1 : 0,
@@ -471,6 +610,9 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
     } else {
       cluster.centroid = updateRunningCentroid(cluster.centroid, cluster.count, embedding);
       cluster.count += 1;
+      cluster.uniqueUsers.add(item.endUserId);
+      if (item.endUserPlan === 'enterprise') cluster.enterpriseCount += 1;
+      if (item.endUserPlan === 'pro') cluster.proCount += 1;
       cluster.sentiments.push(analysis.sentimentScore);
       cluster.urgencies[analysis.urgency] = (cluster.urgencies[analysis.urgency] ?? 0) + 1;
       if (item.hoursAgo <= 24) cluster.recent24h += 1;
@@ -482,13 +624,15 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
 
     await pool.query(
       `INSERT INTO feedbacks
-        (project_id, cluster_id, raw_text, rating, hint_category, category, urgency, sentiment_score, summary, tags, embedding, context_json, app_version, status, ai_provider, created_at, processed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::vector, $12::jsonb, $13, 'processed', 'local', $14, $14)`,
+        (project_id, cluster_id, raw_text, rating, end_user_id, end_user_plan, hint_category, category, urgency, sentiment_score, summary, tags, embedding, context_json, breadcrumbs_json, app_version, status, ai_provider, created_at, processed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::vector, $14::jsonb, $15::jsonb, $16, 'processed', 'local', $17, $17)`,
       [
         projectId,
         cluster.id,
         item.text,
         item.rating,
+        item.endUserId,
+        item.endUserPlan,
         item.hintCategory ?? null,
         analysis.category,
         analysis.urgency,
@@ -497,13 +641,13 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
         JSON.stringify(analysis.tags),
         formatPgVector(embedding),
         JSON.stringify(context),
+        JSON.stringify(item.breadcrumbs ?? []),
         item.appVersion,
         createdDate.toISOString(),
       ],
     );
   }
 
-  // Update each cluster with final running centroid, avg sentiment, and computed impact score
   for (const [, cluster] of clusterMap.entries()) {
     const avgSentiment =
       Math.round(
@@ -511,6 +655,9 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
       ) / 100;
     const impactScore = computeImpactScore({
       count: cluster.count,
+      uniqueUsersCount: cluster.uniqueUsers.size,
+      enterpriseCount: cluster.enterpriseCount,
+      proCount: cluster.proCount,
       avgSentiment,
       urgencyCounts: cluster.urgencies,
       recent24hCount: cluster.recent24h,
@@ -520,16 +667,20 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
       `UPDATE feedback_clusters
        SET centroid = $1::vector,
            feedback_count = $2,
-           avg_sentiment = $3,
-           impact_score = $4,
-           tags = $5::jsonb,
-           first_seen_at = $6,
-           last_seen_at = $7,
+           unique_users_count = $3,
+           enterprise_count = $4,
+           avg_sentiment = $5,
+           impact_score = $6,
+           tags = $7::jsonb,
+           first_seen_at = $8,
+           last_seen_at = $9,
            updated_at = NOW()
-       WHERE id = $8`,
+       WHERE id = $10`,
       [
         formatPgVector(cluster.centroid),
         cluster.count,
+        cluster.uniqueUsers.size,
+        cluster.enterpriseCount,
         avgSentiment,
         impactScore,
         JSON.stringify(Array.from(cluster.tags).slice(0, 6)),
@@ -540,7 +691,7 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
     );
   }
 
-  // 4. Seed realistic Post-Release Spike Alert for v2.4.0 checkout regression
+  // 4. Seed Post-Release Spike Alert + Internal Triage Comment + Audit Log
   const checkoutCluster = clusterMap.get('checkout');
   const v24ReleaseId = releaseIds.get('v2.4.0');
   if (checkoutCluster && v24ReleaseId) {
@@ -552,30 +703,41 @@ export async function runSeed(pool: pg.Pool, force = false): Promise<void> {
         projectId,
         checkoutCluster.id,
         v24ReleaseId,
-        'Bug spike detected after v2.4.0: Checkout payment failures & 500 crash',
+        'BUG spike after v2.4.0: Checkout payment failures & 500 crash on Stripe submit',
         hoursBefore(0.3),
       ],
     );
+    await pool.query(
+      `INSERT INTO cluster_comments (cluster_id, user_id, author_name, body)
+       VALUES ($1, $2, 'Minh Tri (Engineer)', 'Confirmed root cause: Stripe Elements v3 paymentIntent returns null client_secret on 3DS fallback. Hotfix PR #418 in review.')`,
+      [checkoutCluster.id, memberId],
+    );
   }
 
-  // Seed 2 quick items for DevBoard Cloud so project switcher feels alive
+  await pool.query(
+    `INSERT INTO audit_logs (project_id, user_id, actor_email, action, target_type, target_id, metadata_json)
+     VALUES ($1, $2, 'admin@pulsebox.dev', 'project.seeded', 'project', $3, '{"demoUsers":3}'::jsonb)`,
+    [projectId, ownerId, projectId],
+  );
+
+  // Seed DevBoard Cloud item
   const devboardEmbed = localEmbedText('OAuth SSO login keeps redirecting back to sign in screen');
   const devboardCluster = await pool.query<{ id: string }>(
     `INSERT INTO feedback_clusters
-      (project_id, title, summary, category, status, centroid, feedback_count, avg_sentiment, impact_score, tags)
-     VALUES ($1, 'OAuth SSO redirect loop on login', 'Users report SSO login looping back to /login after v1.1.0.', 'bug', 'open', $2::vector, 1, -0.75, 62.4, '["auth","v1.1.0"]'::jsonb)
+      (project_id, title, summary, category, status, centroid, feedback_count, unique_users_count, enterprise_count, avg_sentiment, impact_score, tags, public_visible, upvote_count)
+     VALUES ($1, 'OAuth SSO redirect loop on login', 'Users report SSO login looping back to /login after v1.1.0.', 'bug', 'open', $2::vector, 1, 1, 1, -0.75, 68.4, '["auth","v1.1.0"]'::jsonb, TRUE, 9)
      RETURNING id`,
     [proj2Id, formatPgVector(devboardEmbed)],
   );
   await pool.query(
     `INSERT INTO feedbacks
-      (project_id, cluster_id, raw_text, rating, category, urgency, sentiment_score, summary, tags, embedding, app_version, status, ai_provider, processed_at)
-     VALUES ($1, $2, 'OAuth SSO login keeps redirecting back to sign in screen after v1.1.0 deploy.', 1, 'bug', 'high', -0.75, 'SSO redirect loop after v1.1.0.', '["auth","v1.1.0"]'::jsonb, $3::vector, 'v1.1.0', 'processed', 'local', NOW())`,
+      (project_id, cluster_id, raw_text, rating, end_user_id, end_user_plan, category, urgency, sentiment_score, summary, tags, embedding, app_version, status, ai_provider, processed_at)
+     VALUES ($1, $2, 'OAuth SSO login keeps redirecting back to sign in screen after v1.1.0 deploy.', 1, 'usr_ent_99', 'enterprise', 'bug', 'high', -0.75, 'SSO redirect loop after v1.1.0.', '["auth","v1.1.0"]'::jsonb, $3::vector, 'v1.1.0', 'processed', 'local', NOW())`,
     [proj2Id, devboardCluster.rows[0]!.id, formatPgVector(devboardEmbed)],
   );
 
   console.log(
-    `[pulsebox-seed] Seeded 2 projects, 6 releases, ${SHOPFLOW_SEEDS.length + 1} feedbacks, ${clusterMap.size + 1} pgvector clusters, and 1 post-release spike alert.`,
+    `[pulsebox-seed] Seeded 3 demo RBAC users, 2 projects, 6 releases, ${SHOPFLOW_SEEDS.length + 1} feedbacks, ${clusterMap.size + 1} pgvector clusters, and alert rules.`,
   );
 }
 

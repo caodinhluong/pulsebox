@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
   EMBEDDING_DIM,
+  RRF_K,
   computeImpactScore,
+  computeRrfScore,
   cosineSimilarity,
   detectSpike,
+  formatPgVector,
   localAnalyzeFeedback,
   localEmbedText,
+  parsePgVector,
   updateRunningCentroid,
 } from '@pulsebox/shared';
+import { createAIProvider } from '../../apps/worker/src/ai/factory.js';
+import { loadWorkerConfig } from '../../apps/worker/src/config.js';
 
-describe('@pulsebox/shared vector math & analytics', () => {
+describe('@pulsebox/shared vector math, RRF & analytics', () => {
   it('computes normalized running centroid accurately', () => {
     const v1 = localEmbedText('Checkout crashed with 500 error on Stripe payment');
     const v2 = localEmbedText('Credit card payment failed at checkout screen');
@@ -17,10 +23,13 @@ describe('@pulsebox/shared vector math & analytics', () => {
 
     const centroid = updateRunningCentroid(v1, 1, v2);
     expect(centroid).toHaveLength(EMBEDDING_DIM);
-
-    // Centroid should sit closely between both source vectors
     expect(cosineSimilarity(centroid, v1)).toBeGreaterThan(0.85);
     expect(cosineSimilarity(centroid, v2)).toBeGreaterThan(0.85);
+
+    const serialized = formatPgVector(centroid);
+    const parsed = parsePgVector(serialized);
+    expect(parsed).toHaveLength(EMBEDDING_DIM);
+    expect(cosineSimilarity(centroid, parsed)).toBeGreaterThan(0.999);
   });
 
   it('clusters semantically similar feedback high and unrelated feedback low', () => {
@@ -28,11 +37,8 @@ describe('@pulsebox/shared vector math & analytics', () => {
     const pay2 = localEmbedText('Cannot pay invoice with credit card at checkout');
     const dark = localEmbedText('Please add dark mode theme support for late night use');
 
-    const simSame = cosineSimilarity(pay1, pay2);
-    const simDiff = cosineSimilarity(pay1, dark);
-
-    expect(simSame).toBeGreaterThan(0.6);
-    expect(simDiff).toBeLessThan(0.25);
+    expect(cosineSimilarity(pay1, pay2)).toBeGreaterThan(0.6);
+    expect(cosineSimilarity(pay1, dark)).toBeLessThan(0.25);
   });
 
   it('classifies crash reports with runtime errors as critical bugs', () => {
@@ -56,9 +62,44 @@ describe('@pulsebox/shared vector math & analytics', () => {
     expect(result.tags).toContain('checkout');
   });
 
-  it('ranks high-volume critical negative crash clusters above low-urgency feature requests', () => {
+  it('computes Impact Score v2 with anti-spam unique user damping and Enterprise boost', () => {
+    const singleUserSpam = computeImpactScore({
+      count: 10,
+      uniqueUsersCount: 1,
+      enterpriseCount: 0,
+      avgSentiment: -0.6,
+      urgencyCounts: { medium: 10 },
+      recent24hCount: 2,
+      withConsoleErrorsCount: 0,
+    });
+    const tenUniqueUsers = computeImpactScore({
+      count: 10,
+      uniqueUsersCount: 10,
+      enterpriseCount: 0,
+      avgSentiment: -0.6,
+      urgencyCounts: { medium: 10 },
+      recent24hCount: 2,
+      withConsoleErrorsCount: 0,
+    });
+    const withEnterprise = computeImpactScore({
+      count: 10,
+      uniqueUsersCount: 10,
+      enterpriseCount: 3,
+      avgSentiment: -0.6,
+      urgencyCounts: { medium: 10 },
+      recent24hCount: 2,
+      withConsoleErrorsCount: 0,
+    });
+
+    expect(tenUniqueUsers).toBeGreaterThan(singleUserSpam);
+    expect(withEnterprise).toBeGreaterThan(tenUniqueUsers);
+  });
+
+  it('ranks critical crash clusters far above low-urgency feature requests', () => {
     const criticalScore = computeImpactScore({
       count: 6,
+      uniqueUsersCount: 6,
+      enterpriseCount: 2,
       avgSentiment: -0.85,
       urgencyCounts: { critical: 5, high: 1 },
       recent24hCount: 5,
@@ -66,15 +107,28 @@ describe('@pulsebox/shared vector math & analytics', () => {
     });
     const featureScore = computeImpactScore({
       count: 3,
+      uniqueUsersCount: 3,
       avgSentiment: 0.4,
       urgencyCounts: { low: 3 },
       recent24hCount: 0,
       withConsoleErrorsCount: 0,
     });
 
-    expect(criticalScore).toBeGreaterThan(75);
+    expect(criticalScore).toBeGreaterThan(80);
     expect(featureScore).toBeLessThan(35);
-    expect(criticalScore).toBeGreaterThan(featureScore + 40);
+    expect(criticalScore).toBeGreaterThan(featureScore + 45);
+  });
+
+  it('computes Reciprocal Rank Fusion (RRF) accurately', () => {
+    const topBoth = computeRrfScore(1, 1);
+    const ftsOnly = computeRrfScore(1, null);
+    const rank10Both = computeRrfScore(10, 10);
+
+    expect(topBoth).toBeCloseTo(2 / (RRF_K + 1), 6);
+    expect(ftsOnly).toBeCloseTo(1 / (RRF_K + 1), 6);
+    expect(topBoth).toBeGreaterThan(rank10Both);
+    expect(topBoth).toBeGreaterThan(ftsOnly);
+    expect(computeRrfScore(null, null)).toBe(0);
   });
 
   it('detects rolling-window Z-score spikes while suppressing low-volume noise', () => {
@@ -94,5 +148,13 @@ describe('@pulsebox/shared vector math & analytics', () => {
       zThreshold: 2.0,
     });
     expect(noise.isSpike).toBe(false);
+  });
+
+  it('selects appropriate AI provider from worker configuration', () => {
+    const base = loadWorkerConfig();
+    expect(createAIProvider({ ...base, aiProvider: 'local' }).name).toBe('local');
+    expect(createAIProvider({ ...base, aiProvider: 'auto', geminiApiKey: undefined, openaiApiKey: undefined }).name).toBe('local');
+    expect(createAIProvider({ ...base, aiProvider: 'gemini', geminiApiKey: 'test-key' }).name).toBe('gemini');
+    expect(createAIProvider({ ...base, aiProvider: 'openai', openaiApiKey: 'test-key' }).name).toBe('openai');
   });
 });

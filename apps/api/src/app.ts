@@ -5,20 +5,29 @@ import { resolve } from 'node:path';
 import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import type { Queue } from 'bullmq';
-import type { FeedbackAnalysisJobData } from '@pulsebox/shared';
+import type {
+  FeedbackAnalysisJobData,
+  ReclusterJobData,
+  WebhookDeliveryJobData,
+} from '@pulsebox/shared';
 import type { ApiConfig } from './config.js';
 import { SlidingWindowRateLimiter } from './lib/rate-limit.js';
 import { docsHtml, openApiSpec } from './lib/openapi.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createIngestRouter } from './routes/ingest.js';
 import { createProjectsRouter } from './routes/projects.js';
 import { createClustersRouter } from './routes/clusters.js';
 import { createFeedbacksRouter } from './routes/feedbacks.js';
 import { createAnalyticsRouter } from './routes/analytics.js';
+import { createPublicRouter } from './routes/public.js';
+import { createStreamRouter } from './routes/stream.js';
 
 export interface AppDependencies {
   pool: pg.Pool;
   redis: Redis;
   feedbackQueue: Queue<FeedbackAnalysisJobData>;
+  webhookQueue: Queue<WebhookDeliveryJobData>;
+  reclusterQueue: Queue<ReclusterJobData>;
   config: ApiConfig;
 }
 
@@ -38,20 +47,23 @@ export function createApp(deps: AppDependencies) {
   // Health & Infrastructure Diagnostics
   app.get('/health', async (c) => {
     try {
-      const [pgRes, redisPong, queueCounts] = await Promise.all([
+      const [pgRes, redisPong, fbCounts, whCounts] = await Promise.all([
         deps.pool.query<{ extversion: string }>(
           `SELECT extversion FROM pg_extension WHERE extname = 'vector'`,
         ),
         deps.redis.ping(),
         deps.feedbackQueue.getJobCounts('waiting', 'active', 'completed', 'failed'),
+        deps.webhookQueue.getJobCounts('waiting', 'active', 'completed', 'failed'),
       ]);
 
       return c.json({
         status: 'ok',
+        version: '2.0.0',
         postgres: 'connected',
         pgvector: pgRes.rows[0]?.extversion ?? 'missing',
         redis: redisPong,
-        queue: queueCounts,
+        queue: fbCounts,
+        webhookQueue: whCounts,
         timestamp: new Date().toISOString(),
       });
     } catch (err) {
@@ -86,26 +98,35 @@ export function createApp(deps: AppDependencies) {
     return c.body(js);
   });
 
-  // Public Ingest API
   const rateLimiter = new SlidingWindowRateLimiter(
     deps.redis,
     deps.config.ingestRateLimitMax,
     deps.config.ingestRateLimitWindowSec,
   );
-  app.route(
-    '/v1/ingest',
-    createIngestRouter({
-      pool: deps.pool,
-      feedbackQueue: deps.feedbackQueue,
-      rateLimiter,
-    }),
-  );
 
-  // Dashboard & Analytics API
-  app.route('/v1/projects', createProjectsRouter(deps.pool, deps.config.publicApiUrl));
-  app.route('/v1', createClustersRouter(deps.pool));
-  app.route('/v1', createFeedbacksRouter(deps.pool));
-  app.route('/v1', createAnalyticsRouter(deps.pool));
+  // Public Ingest + SDK Remote Config API
+  const ingestRouter = createIngestRouter({
+    pool: deps.pool,
+    redis: deps.redis,
+    feedbackQueue: deps.feedbackQueue,
+    rateLimiter,
+    keyRotationGraceHours: deps.config.keyRotationGraceHours,
+  });
+  app.route('/v1/ingest', ingestRouter);
+  app.route('/v1/sdk', ingestRouter);
+
+  // Public Roadmap & Upvote Portal API (No Auth Required, Rate Limited)
+  app.route('/v1/public', createPublicRouter(deps.pool, rateLimiter));
+
+  // Authentication API
+  app.route('/v1/auth', createAuthRouter(deps.pool, deps.config));
+
+  // Protected Dashboard, Analytics, Clusters, Feedbacks & Live SSE API
+  app.route('/v1/projects', createProjectsRouter(deps.pool, deps.config, deps.webhookQueue));
+  app.route('/v1', createClustersRouter(deps.pool, deps.config, deps.reclusterQueue, deps.redis));
+  app.route('/v1', createFeedbacksRouter(deps.pool, deps.config, deps.feedbackQueue, deps.redis));
+  app.route('/v1', createAnalyticsRouter(deps.pool, deps.config));
+  app.route('/v1', createStreamRouter(deps.pool, deps.config));
 
   app.onError((err, c) => {
     console.error('[pulsebox-api] Unhandled error:', err);

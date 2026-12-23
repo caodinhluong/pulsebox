@@ -6,6 +6,10 @@ export interface ApiConfig {
   ingestRateLimitMax: number;
   ingestRateLimitWindowSec: number;
   autoSeed: boolean;
+  jwtSecret: string;
+  jwtExpiresInSec: number;
+  refreshExpiresInSec: number;
+  keyRotationGraceHours: number;
 }
 
 export function loadConfig(): ApiConfig {
@@ -19,5 +23,9 @@ export function loadConfig(): ApiConfig {
     ingestRateLimitMax: Number(process.env.INGEST_RATE_LIMIT_MAX || 30),
     ingestRateLimitWindowSec: Number(process.env.INGEST_RATE_LIMIT_WINDOW_SEC || 60),
     autoSeed: process.env.AUTO_SEED === 'true',
+    jwtSecret: process.env.JWT_SECRET || 'pulsebox-dev-jwt-secret-change-in-prod-2026',
+    jwtExpiresInSec: Number(process.env.JWT_EXPIRES_IN_SEC || 3600 * 12),
+    refreshExpiresInSec: Number(process.env.REFRESH_EXPIRES_IN_SEC || 3600 * 24 * 7),
+    keyRotationGraceHours: Number(process.env.KEY_ROTATION_GRACE_HOURS || 24),
   };
 }
